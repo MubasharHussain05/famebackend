@@ -1,14 +1,8 @@
-const sgMail = require('@sendgrid/mail');
 const Campaign = require('../models/Campaign');
 const Contact = require('../models/Contact');
 const Template = require('../models/Template');
-const EmailEvent = require('../models/EmailEvent');
-
-if (!process.env.SENDGRID_API_KEY) {
-  console.error('SENDGRID_API_KEY is not set in environment variables');
-} else {
-  sgMail.setApiKey(process.env.SENDGRID_API_KEY);
-}
+const { sendMail } = require('../services/emailProvider');
+const { processCampaignInBatches, isCampaignActive, getBatchConfig } = require('../services/campaignSender');
 
 exports.sendCampaign = async (req, res) => {
   try {
@@ -41,88 +35,34 @@ exports.sendCampaign = async (req, res) => {
       return res.status(400).json({ message: 'No subscribed contacts found for this segment' });
     }
 
-    // Update campaign status
+    if (campaign.status === 'sending' || isCampaignActive(campaignId)) {
+      return res.status(409).json({ message: 'Campaign is already being sent' });
+    }
+
+    const batchConfig = getBatchConfig(campaign);
+
     campaign.status = 'sending';
     campaign.totalRecipients = contacts.length;
     campaign.sentCount = 0;
     campaign.bounceCount = 0;
+    campaign.errorCount = 0;
     await campaign.save();
 
-    let successCount = 0;
-    let failureCount = 0;
+    processCampaignInBatches(campaignId, req.user.userId).catch((error) => {
+      console.error('Background campaign send error:', error.message);
+    });
 
-    // Send emails to all contacts
-    for (const contact of contacts) {
-      try {
-        // Personalize content
-        let htmlContent = campaign.templateId.htmlContent;
-        let textContent = campaign.templateId.textContent || '';
-        
-        // Replace placeholders with contact data
-        const replacements = {
-          '{{firstName}}': contact.firstName || '',
-          '{{lastName}}': contact.lastName || '',
-          '{{email}}': contact.email || '',
-          '{{segment}}': contact.segment || 'general'
-        };
-        
-        Object.entries(replacements).forEach(([placeholder, value]) => {
-          htmlContent = htmlContent.replace(new RegExp(placeholder, 'g'), value);
-          textContent = textContent.replace(new RegExp(placeholder, 'g'), value);
-        });
-
-        const msg = {
-          to: contact.email,
-          from: {
-            email: process.env.FROM_EMAIL,
-            name: process.env.FROM_NAME
-          },
-          replyTo: process.env.REPLY_TO_EMAIL || process.env.FROM_EMAIL,
-          subject: campaign.subject,
-          html: htmlContent,
-          text: textContent,
-          headers: {
-            'List-Unsubscribe': `<${process.env.APP_BASE_URL}/unsubscribe?email=${encodeURIComponent(contact.email)}>`,
-            'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click'
-          },
-          trackingSettings: {
-            clickTracking: { enable: false },
-            openTracking: { enable: false }
-          }
-        };
-
-        await sgMail.send(msg);
-        successCount++;
-        
-        // Track sent event
-        await EmailEvent.create({
-          campaignId: campaign._id,
-          contactId: contact._id,
-          eventType: 'sent'
-        });
-
-        // Small delay to avoid rate limiting
-        await new Promise(resolve => setTimeout(resolve, 100));
-        
-      } catch (error) {
-        failureCount++;
-      }
-    }
-
-    // Update campaign with final results
-    campaign.status = 'sent';
-    campaign.sentCount = successCount;
-    campaign.bounceCount = failureCount;
-    campaign.sentAt = new Date();
-    await campaign.save();
-
-    res.json({ 
-      message: 'Campaign sent successfully', 
+    res.status(202).json({
+      message: 'Campaign started — emails will be sent in batches',
       campaign,
-      results: {
+      batchConfig: {
         totalRecipients: contacts.length,
-        successCount,
-        failureCount
+        batchSize: batchConfig.batchSize,
+        sendRatePerHour: batchConfig.sendRate,
+        delayPerEmailSeconds: Math.round(batchConfig.delayPerEmailMs / 1000),
+        delayBetweenBatchesMinutes: Math.round(batchConfig.batchDelayMs / 60000),
+        totalBatches: Math.ceil(contacts.length / batchConfig.batchSize),
+        pollStatusAt: `/api/email/delivery-status/${campaignId}`
       }
     });
   } catch (error) {
@@ -142,15 +82,12 @@ exports.sendTestEmail = async (req, res) => {
       return res.status(404).json({ message: 'Template not found' });
     }
 
-    const msg = {
+    await sendMail({
       to: testEmail,
-      from: process.env.FROM_EMAIL,
       subject: `[TEST] ${template.subject}`,
       html: template.htmlContent,
       text: template.textContent
-    };
-
-    await sgMail.send(msg);
+    });
     res.json({ message: 'Test email sent successfully' });
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -196,15 +133,12 @@ exports.sendPersonalizedTestEmail = async (req, res) => {
       subject = subject.replace(new RegExp(placeholder, 'g'), value);
     });
 
-    const msg = {
+    await sendMail({
       to: testEmail,
-      from: process.env.FROM_EMAIL,
       subject: `[TEST] ${subject}`,
       html: htmlContent,
       text: textContent
-    };
-
-    await sgMail.send(msg);
+    });
     res.json({ 
       message: 'Personalized test email sent successfully',
       personalizedWith: {
@@ -222,20 +156,44 @@ exports.sendPersonalizedTestEmail = async (req, res) => {
 
 exports.validateSendGridConfig = async (req, res) => {
   try {
-    const testMsg = {
+    if (process.env.EMAIL_PROVIDER === 'resend') {
+      if (!process.env.RESEND_API_KEY) {
+        return res.status(400).json({ valid: false, message: 'RESEND_API_KEY is not set' });
+      }
+      return res.json({
+        valid: true,
+        message: 'Resend configuration is valid',
+        provider: 'resend',
+        from: process.env.FROM_EMAIL
+      });
+    }
+
+    if (process.env.EMAIL_PROVIDER === 'gmail') {
+      const transporter = require('nodemailer').createTransport({
+        service: 'gmail',
+        auth: {
+          user: process.env.EMAIL_USER,
+          pass: process.env.EMAIL_PASS
+        }
+      });
+      await transporter.verify();
+      return res.json({ valid: true, message: 'Gmail SMTP configuration is valid', provider: 'gmail' });
+    }
+
+    const sgMail = require('@sendgrid/mail');
+    sgMail.setApiKey(process.env.SENDGRID_API_KEY);
+
+    await sgMail.send({
       to: 'test@example.com',
       from: process.env.FROM_EMAIL || 'mubasharhussain26a@gmail.com',
       subject: 'SendGrid Configuration Test',
       text: 'This is a test message to validate SendGrid configuration.',
       mailSettings: {
-        sandboxMode: {
-          enable: true
-        }
+        sandboxMode: { enable: true }
       }
-    };
+    });
 
-    await sgMail.send(testMsg);
-    res.json({ valid: true, message: 'SendGrid configuration is valid' });
+    res.json({ valid: true, message: 'SendGrid configuration is valid', provider: 'sendgrid' });
   } catch (error) {
     res.status(400).json({ valid: false, message: error.message });
   }
@@ -244,13 +202,29 @@ exports.validateSendGridConfig = async (req, res) => {
 exports.getDeliveryStatus = async (req, res) => {
   try {
     const { campaignId } = req.params;
-    const campaign = await Campaign.findById(campaignId);
-    
+    const campaign = await Campaign.findOne({
+      _id: campaignId,
+      userId: req.user.userId
+    });
+
     if (!campaign) {
       return res.status(404).json({ message: 'Campaign not found' });
     }
 
-    res.json({ campaign });
+    const progress = campaign.totalRecipients > 0
+      ? Math.round((campaign.sentCount / campaign.totalRecipients) * 100)
+      : 0;
+
+    res.json({
+      campaign,
+      progress: {
+        percent: progress,
+        sent: campaign.sentCount,
+        total: campaign.totalRecipients,
+        failed: campaign.errorCount,
+        isActive: isCampaignActive(campaignId)
+      }
+    });
   } catch (error) {
     res.status(500).json({ message: error.message });
   }

@@ -16,8 +16,8 @@ router.post('/send-personalized-test', authenticateToken, sendPersonalizedTestEm
 // Validate SendGrid configuration
 router.get('/validate-config', authenticateToken, validateSendGridConfig);
 
-// Get delivery status
-router.get('/delivery-status/:campaignId', getDeliveryStatus);
+// Get delivery status (poll while campaign is sending)
+router.get('/delivery-status/:campaignId', authenticateToken, getDeliveryStatus);
 
 // Legacy test route
 router.get('/send-email', async (req, res) => {
